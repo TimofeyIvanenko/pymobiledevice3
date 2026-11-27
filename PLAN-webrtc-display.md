@@ -1,254 +1,178 @@
-# План перевода display serve-web на WebRTC
+# План нативной связки pymobiledevice3 и LiveKit
 
-Статус: план реализации; поведение библиотеки в этой ветке пока не меняется.
-Проверено 27 ноября 2026 года. Под `genomics-dongle` в запросе понимается
-`nomix-ai/nomix-dongle`, обсуждавшийся в этом чате.
+Статус: пересмотренный план первого этапа; реализация пока не меняется.
+Дата: 27 ноября 2026 года. Этот план заменяет предыдущий расширенный план
+переделки `serve-web`: сначала соединяем два существующих pipeline.
 
-## 1. Проверенная исходная точка
+## 1. Цель и исходная точка
+
+Получить H.265 штатным способом pymobiledevice3 и опубликовать его штатным способом
+LiveKit. Собственный код ограничивается адаптацией данных, конфигурацией и общим
+жизненным циклом запуска.
 
 - Ветка: `codex/display-webrtc`.
-- Основа: официальный `doronz88/pymobiledevice3/master`, commit
+- Официальная основа: `doronz88/pymobiledevice3/master`,
   `9d54c30ed2a37c761ec43dbdb9eeaaa613daecb2` от 26 ноября 2026 года.
-  SHA проверен через `git ls-remote upstream refs/heads/master` после `git fetch upstream master`.
-- Референс: `nomix-ai/nomix-dongle`, ветка `codex/video-only`, commit
+- Референс связки: `nomix-ai/nomix-dongle/codex/video-only`,
   `399a4b496584f8410bb152796a23b3ac2741ae7d`.
-- Старый `codex/serve-web-userspace-reconnect` не является основой новой ветки.
-  Его изменения автоматически не переносятся.
+- Под нативностью понимаются штатные API и штатное поведение обоих проектов.
+  Одна пользовательская команда может управлять Python-источником и Go publisher;
+  объединение в один OS process не является условием первого этапа.
 
-Сейчас `serve-web` получает RTP/HEVC от DisplayService, собирает access units и
-передаёт их через HTTP `/stream.bin`. Браузер декодирует видео через WebCodecs.
-Аудио идёт отдельным PCM-потоком `/audio.bin`; управление, clipboard и accessibility
-используют HTTP. Это подтверждено текущими `screen_stream.py`, CLI и ресурсами viewer.
-
-Заменяется доставка видео из ПК в браузер. USB/userspace-туннель, DisplayService,
-сессии телефона, его RTCP, выбор дисплея и кодирование H.265 на iPhone сохраняются.
-
-## 2. Целевая архитектура
+## 2. Единственная новая цепочка
 
 ```text
-iPhone / DisplayService / H.265
-    -> официальный ScreenStreamServer и его /stream.bin
-    -> небольшой Go publisher: HEVC access units -> официальный LiveKit SDK/Pion
-    -> LiveKit SFU
-    -> LiveKit JS SDK -> HTMLVideoElement -> существующий renderer viewer
-
-viewer -> прежний HTTP origin -> touch / key / button / clipboard / accessibility
+iPhone
+  -> штатный DisplayService / ScreenStreamServer pymobiledevice3
+  -> существующий /stream.bin на loopback
+  -> небольшой Go adapter
+  -> официальный LiveKit Go SDK: H.265 sample track
+  -> LiveKit SFU
+  -> обычный LiveKit-клиент
 ```
 
-Первый backend — LiveKit, как в референсе. Отдельный direct-P2P backend не входит
-в эту задачу. LiveKit URL и credentials задаются конфигурацией; SFU не запускается
-скрыто самим `serve-web`.
+Устройство и его медиасессии принадлежат pymobiledevice3. WebRTC-соединение,
+пакетизация, SRTP и передача зрителям принадлежат LiveKit/Pion. Адаптер не кодирует
+и не декодирует видео на ПК.
 
-Выбирается Go helper, а не новый Python WebRTC engine: проверенный референс уже
-использует официальный путь публикации готового H.265 без перекодирования.
-Текущая документация LiveKit перечисляет public pre-encoded API для Go, Rust и C++;
-доступность эквивалентного Python API не предполагается без отдельной проверки.
-Python остаётся владельцем устройства и жизненного цикла команды.
+Встроенный `serve-web` viewer, HTTP controls, clipboard, accessibility и текущая
+аудиосессия продолжают работать как сейчас. Для первого этапа не требуется
+заменять renderer или создавать новый браузерный интерфейс.
 
-Для разработки добавить явный режим `--video-transport webrtc`; старый режим
-обозначить `webcodecs`. Переключение режима по умолчанию — последний отдельный шаг
-после приёмки. Не делать неявный fallback на другой транспорт при ошибке WebRTC.
+## 3. Минимальная реализация
 
-Обычная установка и Python 3.9+ продолжают работать без Go. WebRTC-режим требует
-подготовленный helper и доступный LiveKit. При отсутствии конфигурации CLI выдаёт
-понятное сообщение и не подключается к телефону ради заведомо неработающего режима.
+### Шаг 1. Публикатор на официальном SDK
 
-## 3. Что переносить из nomix-dongle
+Взять из nomix-dongle только рабочую последовательность:
+подключение к комнате, `NewLocalSampleTrack`, `PublishTrack`, `WriteSample` и
+`WithRTCPHandler`. Использовать standard screen-share track с H.265.
 
-| Механизм | Решение |
+LiveKit URL и publish token задаются оператором через конфигурацию/окружение.
+Для прототипа подходят обычные `LIVEKIT_URL` и `LIVEKIT_TOKEN`; секреты не выводятся
+в лог. Токены создаёт существующий LiveKit issuer, отдельный backend не нужен.
+Вызов Nomix `/api/v1/start` в библиотеку не переносится.
+
+Начальные версии Go dependencies — из проверенного референса: LiveKit Go SDK
+`v2.18.1`, protocol `v1.49.0`, Pion WebRTC `v4.2.22`, RTCP `v1.2.18`.
+Закрепить их в отдельном `go.mod`/`go.sum`.
+
+### Шаг 2. Только необходимый адаптер формата
+
+Использовать существующие `/codec` и `/stream.bin`, без нового протокола передачи
+видеоданных между частями.
+
+- Разбирать длину и тип сообщения. Только типы 0/1/2 содержат HEVC.
+- Переводить length-prefixed NAL в Annex B для выбранного SDK.
+- Сохранять текущие VPS/SPS/PPS и добавлять их к ключевому кадру. Это параметры
+  кодека, не кэш всей последовательности изображения.
+- Типы 3/4/5 разбирать как JSON: config, rotation и online/disconnected.
+  Не подавать их в HEVC parser. Учитывать reset и смену параметров.
+- Использовать геометрию источника; различать physical display size и coded size.
+  Если имеющихся данных недостаточно, использовать готовый codec parser для
+  недостающих полей, а не переносить весь HEVC/CABAC generator.
+- Передавать реальные интервалы поступления кадров без собственного clamp
+  5–200 мс; RTP timestamp ведёт SDK. Время поступления не называть capture time.
+
+Буферы адаптера ограничены. При потере части зависимой последовательности запросить
+новый keyframe штатным способом, не продолжая выдавать заведомо неполные кадры.
+
+### Шаг 3. Связать штатный feedback
+
+Стандартный RTCP PLI/FIR от LiveKit преобразуется в вызов существующего `/pli`
+pymobiledevice3. Дальнейшее общение с кодировщиком телефона выполняет его штатная
+реализация.
+
+Переиспользовать имеющиеся механизмы SDK и источника. Новые циклы RTCP/RCTL,
+периодические restart и собственный bitrate controller не добавлять.
+
+### Шаг 4. Одна команда pymobiledevice3
+
+Предлагаемое имя новой команды, пока отсутствующей в реализации:
+
+```shell
+pymobiledevice3 --reconnect developer core-device display serve-livekit
+```
+
+Команда использует тот же `RSDServiceProviderDep` и настройки выбора дисплея, что
+`serve-web`. Она запускает обычный `ScreenStreamServer`, ждёт готовности локального
+источника и запускает подготовленный Go helper. Минимальные параметры — LiveKit
+URL/token, путь к helper и нужные существующие параметры источника.
+
+Python управляет запуском, отменой и завершением обеих частей через asyncio.
+При завершении команды helper также завершается. Потерю телефона обслуживает
+существующий глобальный `--reconnect`; соединение LiveKit восстанавливает SDK в
+рамках его штатных возможностей. Терминальная ошибка показывается как ошибка,
+а не скрывается дополнительным supervisor.
+
+Использовать loopback HTTP. Если у источника включены password/HTTPS, адаптер
+должен работать с этими настройками; не ослаблять существующую авторизацию.
+Go compiler нужен для сборки helper, но не при каждом запуске команды.
+
+## 4. Граница первого этапа
+
+В первый этап входят publisher, adapter, feedback и CLI orchestration.
+Следующие элементы старого плана и nomix-dongle сюда не входят:
+
+| Механизм | Решение первого этапа |
 | --- | --- |
-| `NewLocalSampleTrack`, H.265, `PublishTrack`, RTCP callback | Переиспользовать официальный SDK и проверенную схему вызовов |
-| Чтение `/stream.bin`, length-prefixed NAL -> Annex B | Перенести небольшой адаптер с проверкой размеров |
-| VPS/SPS/PPS перед ключевым кадром | Сохранить |
-| Ограниченный GOP cache для первого изображения | Сохранить функцию; инвалидировать при смене конфигурации/источника |
-| Запрос нового IDR через `/pli` | Использовать официальный HTTP endpoint и его штатную логику |
-| Собственные RTP/RTCP/RCTL телефона | Не переносить; они уже реализованы upstream |
-| Вызов Nomix `/api/v1/start`, identity `phone`, версия `dongle-0.1` | Не встраивать в общее ядро; это отдельная интеграция продукта |
-| Жёсткий cap 1 Мбит/с и monkeypatch private helper | Не переносить как обязательное условие |
-| Synthetic P, CABAC, POC/diverged/broken | Не переносить в базовый вариант автоматически |
-| Replay полного GOP на каждый PLI | Заменить явным bootstrap-запросом viewer |
-| Clamp длительности кадров 5–200 мс | Не копировать; задать проверенную временную шкалу |
-| `frames_repeat=1`, `key_every=10` | Не объявлять без соответствующего поведения; это контракт Nomix, не LiveKit |
-| Bash supervisor | Не переносить внутрь библиотеки; helper управляется командой Python |
+| Synthetic P, CABAC, POC/diverged/broken | Не переносить |
+| Полный GOP cache и replay на каждый PLI | Не переносить |
+| Собственный `/webrtc/bootstrap` | Не добавлять |
+| `/webrtc/config`, новый frontend и переключение video-transport default | Отложить до работающего стыка |
+| Контракт `pmd3.source`, `frames_repeat`, `key_every` | Не вводить как условие базовой публикации |
+| Cap 1 Мбит/с и monkeypatch | Оставить штатные параметры кодировщика |
+| Собственные keep-awake, RTCP телефона и reconnect fork | Использовать текущий upstream |
+| Nomix API, JPEG, Defer, atlas и watchdog приложения | Не изменять в этой ветке |
+| Перенос controls или аудио в LiveKit | Отдельная задача |
+| Перекодирование H.265 в H.264 на ПК | Не добавлять |
 
-Точка старта зависимостей helper — версии проверенного референса:
-LiveKit Go SDK `v2.18.1`, protocol `v1.49.0`, Pion WebRTC `v4.2.22`, RTCP `v1.2.18`.
-Зафиксировать их в отдельном `go.mod`/`go.sum`; не изменять Go dependencies других
-репозиториев. Версии LiveKit server и JS SDK записать в интеграционной матрице.
+Информацию о состоянии источника на первом этапе корректно разбирать и отражать
+в диагностике/жизненном цикле. Прикладной контракт её передачи в нашу панель
+пока не проектировать.
 
-## 4. Совместимость с актуальным ScreenStreamServer
+## 5. Файлы и порядок коммитов
 
-Go reader должен разбирать тип сообщения, а не отбрасывать первый байт, как сейчас
-делает старый референс:
-
-| Тип | Содержимое | Обработка |
-| --- | --- | --- |
-| 0 | HEVC key AU | Отправить с актуальными VPS/SPS/PPS; обновить GOP |
-| 1 | HEVC delta AU | Отправлять только при корректной цепочке ссылок |
-| 2 | HEVC key AU с reset | Начать новую последовательность; сбросить несовместимый кэш |
-| 3 | JSON decoder config, включая `display` при наличии | Обновить конфигурацию и её поколение; это не HEVC |
-| 4 | JSON `rotation` | Передать viewer как состояние; это не HEVC |
-| 5 | JSON `online`, возможен `disconnected` | Обновить состояние источника; это не видеокадр и не периодический heartbeat |
-
-При старте использовать `/codec` для исходной конфигурации. Различать размер
-закодированного кадра из SPS и размер/ориентацию физического дисплея из `display`.
-Не сохранять дефолт 752 x 1344 для всех телефонов. Для размера HEVC сначала проверить
-готовые средства закреплённых dependencies; при их отсутствии переиспользовать
-проверенную часть SPS reader референса без генератора skipped pictures.
-
-Обновление VPS/SPS/PPS, смена дисплея и reset отделяют старый GOP от нового.
-При необходимости перепубликации track viewer должен корректно сменить дорожку.
-Нельзя отдавать кэш старого дисплея после новой конфигурации.
-
-В исходном протоколе нет явного capture timestamp на каждый AU. Для первой версии
-использовать монотонную шкалу поступления AU и явно документировать её смысл.
-Паузы не сжимать произвольным clamp. Для bootstrap определить отдельную политику
-RTP timestamps и pacing; сверить её с закреплённым SDK и проверить в браузерах.
-Не обещать измерение glass-to-glass latency по времени приёма AU.
-
-## 5. Неподвижный экран и первое изображение
-
-Базовый вариант допускает тишину на неизменившемся экране. Viewer сохраняет
-последнюю картинку, а доступность источника получает из его состояния и жизненного
-цикла соединений. Наличие комнаты или новой даты отображения старых пикселей
-не является подтверждением нового capture.
-
-При подписке или возврате viewer выполнить защищённый HTTP
-`POST /webrtc/bootstrap` на тот же origin. Python передаёт запрос helper; helper
-отправляет актуальный ограниченный GOP, если он есть. При пустом/невалидном кэше
-используется штатный запрос ключевого кадра и ожидание готовности источника.
-Первый холодный старт измеряется отдельно от поздней подписки к прогретому потоку.
-
-Запросы объединяются, но новый viewer не должен ждать глобальный восьмисекундный
-cooldown. Обычный PLI передаётся upstream для recovery; он сам по себе не должен
-безусловно запускать бесконечные replay GOP. Событие `OnLocalTrackSubscribed`
-не использовать как универсальный сигнал каждого нового зрителя: оно не покрывает
-проверенные hidden/once-ever сценарии.
-
-Если эта схема не проходит браузерную приёмку, не маскировать проблему дополнительными
-таймерами. Отдельно сравнить её с режимом повторов из референса. Включение synthetic
-возможно только как явный, отдельно проверенный режим вместе со всем необходимым
-resync. Не переносить половину этой подсистемы.
-
-Внешний viewer, включая панель Nomix, должен реализовать тот же bootstrap-контракт
-или согласованный адаптер. Его совместимость не следует автоматически из успешной
-публикации в LiveKit. Изменения JPEG/Defer/multiview в NomixClicker не входят в эту
-ветку; для интеграции отдельно согласовать freshness и состояние источника.
-
-## 6. Viewer, управление и звук
-
-- Добавить защищённый `/webrtc/config`: URL, subscribe-only token, ожидаемый
-  publisher/track и версия метаданных. Не передавать браузеру publisher token
-  или ключ подписи токенов.
-- Публикующий и зрительский credentials получать из явной конфигурации/поставщика
-  токенов. Не копировать Nomix handshake в CLI. Учесть перевыдачу credentials при
-  новом join; долгоживущую сессию не обрывать только из-за TTL начального токена.
-- Передавать через стандартные participant attributes версионированное состояние
-  `pmd3.source`: поколение конфигурации, online/disconnected, дисплей и rotation.
-  Publisher token должен разрешать обновление собственных attributes.
-- Заменить в WebRTC-режиме `fetch('/stream.bin')` и `VideoDecoder` на подписку
-  через официальный JS SDK и скрытый `HTMLVideoElement` с MediaStream.
-- Сохранить существующие `drawFrame`/crop compensation/rotation/zoom/PNG screenshot
-  через адаптер renderer к video element и `requestVideoFrameCallback`. Не требовать
-  `VideoDecoder` или `VideoFrame` для нового video path; владение и `close()` у
-  VideoFrame не переносить на HTMLVideoElement.
-- Проверить геометрию касаний при повороте, смене дисплея и изменении разрешения.
-  Прежние `/touch`, `/key`, `/button`, clipboard и accessibility остаются на HTTP.
-- Сохранить password, origin checks, HTTPS и secure-context возможности clipboard.
-  Внутреннее подключение helper к источнику должно работать и с Basic auth/HTTPS,
-  без отключения существующих проверок для внешнего viewer.
-- Аудиосессию телефона и `/audio.bin` на первом этапе сохранить. Она участвует
-  в текущем pipeline даже без звука в браузере. Перекодирование AAC-ELD/PCM в Opus
-  и перенос аудио в WebRTC — отдельное расширение. Проверить звук и A/V offset;
-  недопустимая регрессия блокирует переключение дефолта.
-- Проверять H.265 в реальном Chrome и Safari/WebKit. Не добавлять молчаливое
-  H.265 -> H.264 перекодирование на ПК при отсутствии поддержки браузера.
-
-## 7. План изменений по файлам
-
-| Файл/каталог | Планируемая ответственность |
+| Изменение | Объём |
 | --- | --- |
-| `pymobiledevice3/cli/developer/core_device.py` | Только CLI options, проверки конфигурации и вызов orchestration |
-| `pymobiledevice3/services/screen_webrtc.py` (новый) | Запуск/остановка helper, конфигурация, bootstrap и состояние; без дублирования DisplayService |
-| `pymobiledevice3/remote/core_device/screen_stream.py` | Сохранить device pipeline; добавить hooks/HTTP endpoints конфигурации и bootstrap |
-| `misc/webrtc-publisher/` (новый) | Отдельный Go module: reader текущего framing, HEVC adapter, cache, LiveKit publisher |
-| `pymobiledevice3/resources/serve_web/viewer.js` | Выбор транспорта, подключение SDK, renderer adapter, bootstrap, lifecycle |
-| `pymobiledevice3/resources/serve_web/viewer.html` и соседний `viewer.css` | Минимальные изменения media element и состояния соединения |
-| `pymobiledevice3/resources/serve_web/vendor/` и `pyproject.toml` | Закреплённый официальный JS SDK с лицензией и package-data; без обязательного CDN |
-| `tests/remote/core_device/` | Контракты framing/state/bootstrap/lifecycle и регрессии прежнего транспорта |
-| `misc/webrtc-publisher/` tests | Parser, HEVC и RTP timeline; loopback интеграция с LiveKit |
-| Browser integration harness | Chrome/WebKit, холодный/поздний viewer, тишина, resume, rotation и control geometry |
-| `docs/guides/screen-mirroring.md`, `mkdocs.yml` при новом guide | Установка helper, SFU, режимы, совместимость и диагностика |
+| `misc/webrtc-publisher/` (новый Go module) | Чтение источника, адаптация HEVC и публикация через SDK |
+| `pymobiledevice3/services/screen_livekit.py` (новый) | Async orchestration существующего сервера и helper |
+| `pymobiledevice3/cli/developer/core_device.py` | Небольшая команда `serve-livekit`, только options и delegation |
+| `pymobiledevice3/remote/core_device/screen_stream.py` | Только если нужен небольшой readiness/lifecycle hook; device pipeline не переписывать |
+| Целевые tests рядом с соответствующими компонентами | Framing 0-5, lifecycle и loopback LiveKit smoke |
+| `docs/guides/screen-mirroring.md` | Сборка helper, конфигурация, запуск и проверенные ограничения |
 
-Размещение новых файлов уточняется при реализации по соседним patterns, без
-реорганизации существующих модулей. Новые imports не должны менять поведение
-команд, которым WebRTC не нужен; учитывать lazy imports Python 3.15.
+Порядок: сначала adapter/publisher с локальным источником, затем команда Python,
+затем проверка на iPhone и документация. Каждый коммит содержит свои проверки.
+Python 3.9+ и lazy imports сохраняются; команды без LiveKit не требуют helper.
 
-Helper управляется `asyncio.create_subprocess_exec`, не блокирует event loop.
-Конфигурация и небольшие команды bootstrap/stop могут идти через stdin как JSON
-lines; stdout — машинное состояние, stderr — логи. Видеоданные на первом этапе
-читаются из существующего loopback HTTP endpoint: дополнительный бинарный IPC
-и обход сборки AU upstream не нужны.
+## 6. Что проверить до объявления первого этапа готовым
 
-Путь к helper задаётся явно; runtime не требует Go compiler. Первым шагом достаточно
-документированной сборки для разработки. До переключения дефолта подготовить
-воспроизводимые binaries и smoke checks для macOS arm64/amd64, Linux arm64/amd64
-и Windows amd64; отсутствие платформенной поддержки должно быть явным.
+1. Запустить один iPhone и увидеть его H.265 в обычном LiveKit-клиенте.
+2. Проверить, что на ПК нет video decode/encode и используется один штатный pipeline
+   захвата pymobiledevice3; LiveKit не открывает вторую независимую сессию телефона.
+3. Проверить движение, тишину, возобновление и подключение второго зрителя.
+4. Проверить types 2/3/4/5: reset, смену конфигурации, поворот, offline и завершение.
+5. Проверить запрос keyframe от LiveKit, Ctrl+C и штатный `--reconnect` того же UDID.
+6. Проверить настоящее видео в Chrome и Safari; capabilities check недостаточен.
+7. Зафиксировать время первого кадра, CPU/RSS, реальные bytes и сообщения об ошибках.
+   Отдельно записать платформу, модель телефона и версии SDK/server/browser.
 
-## 8. Порядок реализации
+Поздний зритель на статичном экране — отдельный результат этой проверки. Штатный
+PLI может ждать нового изображения от телефона. Мгновенный первый кадр этому
+зрителю не обещается: SDK не заменяет автоматически кэш изображения. Если без
+дополнительной логики сценарий не работает, записать ограничение первого этапа
+и отдельно решить, какой точечный механизм действительно требуется.
 
-1. Зафиксировать baseline: текущий WebCodecs viewer, кодеки, звук, геометрию,
-   первый кадр, PLI, байты, CPU/RSS. Использовать одинаковые устройства и сцены.
-2. Реализовать и протестировать reader типов 0-5, config generation и ограниченный
-   GOP cache. Никакой новой сессии телефона, synthetic или Nomix API на этом этапе.
-3. Добавить публикацию H.265 через закреплённый Go SDK, feedback через `/pli`,
-   правдивые размеры и временную шкалу. Проверить loopback SFU без телефона.
-4. Включить явный `webrtc` режим, orchestration helper, `/webrtc/config` и bootstrap.
-   Добавить LiveKit JS client к существующему renderer; сохранить HTTP controls.
-5. Пройти статический экран, поздних зрителей, resume, конфигурационные события,
-   звук/геометрию и штатный CLI `--reconnect` с тем же UDID.
-6. Проверить интеграцию с внешним viewer через документированный контракт.
-   Для Nomix отдельно подтвердить JPEG, Defer и multiview; не объявлять их
-   автоматически поддержанными одним наличием H.265 track.
-7. Только после приёмки переключить выбранный video path в этой ветке на WebRTC,
-   оставить явный legacy режим и обновить guide/CLI help. Затем решать, что можно
-   удалить из старого video decoder path; общий renderer/audio/control не удалять.
+Смена встроенного viewer и готовность продукта на 20 телефонов этим этапом
+не объявляются. Новые механизмы добавляются после наблюдаемой необходимости,
+а не заранее для покрытия всех будущих сценариев.
 
-Каждый шаг — отдельное небольшое изменение с соответствующими проверками.
-Этот план не требует изменения приложений на iPhone, WDA или HID-адаптера Nomix.
+Проверки реализации: целевые pytest, `pyright --venvpath .`, `go test` и `go vet`.
+Для этого изменения плана проверить Markdown, пути и отсутствие runtime diff.
 
-## 9. Приёмка
+## 7. Источники
 
-| Сценарий | Критерий |
-| --- | --- |
-| Framing 0-5 | JSON не попадает в HEVC parser; reconfigure/reset не используют старый GOP |
-| Два и более зрителей | Один DisplayService pipeline на устройство; независимое отключение зрителей |
-| Поздний viewer на неподвижном экране | Актуальная картинка из кэша без движения телефона; измерить p50/p95 против baseline; восьмисекундное ожидание не принимается |
-| Статика дольше двух минут | Картинка сохраняется; нет бесконечного PLI/replay, ложного offline и повторных media restarts из-за отсутствия движения |
-| Resume и потери | Правильная цепочка ссылок, ограниченные буферы, отсутствие постоянного повторения старого изображения |
-| Config/rotation/display change | Верная картинка, orientation, screenshot и координаты касаний |
-| Отключение и `--reconnect` | Штатное завершение/повтор CLI; helper не остаётся сиротой; подключается тот же UDID |
-| HTTP password/HTTPS | Работают viewer, helper, bootstrap, controls и clipboard при прежних правилах доступа |
-| Chrome и Safari/WebKit | Полный streaming тест; проверка capabilities сама по себе недостаточна |
-| Аудио | Существующий звук работает; A/V offset сравнен с baseline |
-| Ресурсы | Учитываются реальные сетевые bytes, включая replay; нет host video transcode |
-| 20 телефонов | Отдельный нагрузочный прогон всей принятой конфигурации; однотелефонные результаты не объявляются доказательством ёмкости |
-
-Выполнять `pyright --venvpath .` по правилам репозитория; при изменении Python —
-целевые pytest. JS проверять синтаксически и браузерными тестами, helper — `go test`
-и `go vet`. Для этого planning-only commit проверить Markdown, ссылки/пути,
-отсутствие runtime diff и доступные обязательные проверки репозитория.
-
-## 10. Источники и ограничения доказательств
-
-- [Актуальная официальная основа](https://github.com/doronz88/pymobiledevice3/commit/9d54c30ed2a37c761ec43dbdb9eeaaa613daecb2).
-- [ScreenStreamServer и framing](https://github.com/doronz88/pymobiledevice3/blob/9d54c30ed2a37c761ec43dbdb9eeaaa613daecb2/pymobiledevice3/remote/core_device/screen_stream.py).
-- [Текущий browser viewer](https://github.com/doronz88/pymobiledevice3/blob/9d54c30ed2a37c761ec43dbdb9eeaaa613daecb2/pymobiledevice3/resources/serve_web/viewer.js).
-- [Проверенный nomix-dongle reference](https://github.com/nomix-ai/nomix-dongle/tree/399a4b496584f8410bb152796a23b3ac2741ae7d).
-- [Официальный LiveKit pre-encoded API](https://docs.livekit.io/transport/media/pre-encoded/).
-- [Предыдущий аудит с результатами опытов](https://app.notion.com/p/424ce96b889881159231c3d4d9208d2c).
-
-Предыдущий локальный Chrome опыт подтвердил работоспособность тишины без synthetic,
-но простой replay cooldown дал 8,54 секунды до первого кадра позднего зрителя.
-Это обосновывает явный bootstrap, а не готовность новой реализации. Полный Safari,
-физический reconnect и 20 телефонов в рамках этого плана ещё не проверялись.
+- [Официальная основа pymobiledevice3](https://github.com/doronz88/pymobiledevice3/commit/9d54c30ed2a37c761ec43dbdb9eeaaa613daecb2).
+- [Референс nomix-dongle](https://github.com/nomix-ai/nomix-dongle/tree/399a4b496584f8410bb152796a23b3ac2741ae7d).
+- [Официальная публикация готового видео LiveKit](https://docs.livekit.io/transport/media/pre-encoded/).
+- [Предыдущий аудит необходимости кастомизации](https://app.notion.com/p/424ce96b889881159231c3d4d9208d2c).
