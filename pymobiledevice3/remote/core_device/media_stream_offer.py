@@ -256,6 +256,7 @@ def build_media_blob_video(
     decoder_name: str = DEFAULT_DECODER_NAME,
     timestamp: int = _CAPTURED_VIDEO_TIMESTAMP,
     bitrate_tiers: tuple[tuple[int, int, Optional[int]], ...] = _DEFAULT_VIDEO_BITRATE_TIERS,
+    bitrate_cap: int = 0,
 ) -> bytes:
     """Build the video mediaBlob protobuf programmatically.
 
@@ -288,6 +289,12 @@ def build_media_blob_video(
       too sparse) and AVC has no tile-level parallelism, so the encoder
       stays at 1 tile regardless.
     """
+    if bitrate_cap < 0:
+        raise ValueError("video bitrate cap cannot be negative")
+    if bitrate_cap:
+        bitrate_tiers = tuple(
+            (kind, min(bps, bitrate_cap) if kind == 0 else bps, cap) for kind, bps, cap in bitrate_tiers
+        )
     video_settings = (
         _tag(1, 0)
         + _varint_padded(session_id, 5)
@@ -433,6 +440,7 @@ def build_negotiator_offer_video(
     tiles_per_frame: int = 1,
     hevc_features: str = _DEFAULT_HEVC_FEATURES,
     avc_features: str = _DEFAULT_AVC_FEATURES,
+    bitrate_cap: int = 0,
 ) -> bytes:
     """Build the full ``negotiatorOffer`` bplist for a video stream.
 
@@ -447,6 +455,7 @@ def build_negotiator_offer_video(
     :param tiles_per_frame: Pass through to :func:`build_media_blob_video`.
     :param hevc_features: HEVC capability string declared inside the bank.
     :param avc_features: AVC capability string declared inside the bank.
+    :param bitrate_cap: Primary video bitrate cap in bps; zero keeps the default tiers.
     """
     endpoint_info = build_remote_endpoint_info(host_model, host_os_version, host_build)
     media_blob = build_media_blob_video(
@@ -457,6 +466,7 @@ def build_negotiator_offer_video(
         tiles_per_frame=tiles_per_frame,
         hevc_features=hevc_features,
         avc_features=avc_features,
+        bitrate_cap=bitrate_cap,
     )
     # Apple uses zlib level 9 (best). Default Python level (6) produces a
     # different byte stream and the device rejects it with "Invalid Parameter".

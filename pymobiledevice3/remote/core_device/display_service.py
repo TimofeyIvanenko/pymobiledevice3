@@ -101,6 +101,7 @@ class DisplayService(CoreDeviceService):
         tiles_per_frame: int = 1,
         hevc_features: Optional[str] = None,
         avc_features: Optional[str] = None,
+        bitrate_cap: int = 0,
     ) -> dict[str, Any]:
         """Start an RTP video stream of one of the device's displays.
 
@@ -132,6 +133,7 @@ class DisplayService(CoreDeviceService):
                              negotiates (``None`` keeps the module default; see
                              ``media_stream_offer._DEFAULT_AVC_FEATURES`` for
                              why ``VRAE:0`` must stay out of it).
+        :param bitrate_cap: Primary video bitrate cap in bps; zero keeps the default tiers.
         :return: Response dict with ``connection`` (carries ``sender`` port + full
                  ``streamConfig``) and ``negotiatorAnswer``.
         :raises DeviceVersionNotSupportedError: The device is older than `VIDEO_STREAM_MIN_VERSION`.
@@ -153,6 +155,7 @@ class DisplayService(CoreDeviceService):
             ltrp_enabled=ltrp_enabled,
             fec_enabled=fec_enabled,
             tiles_per_frame=tiles_per_frame,
+            bitrate_cap=bitrate_cap,
             **offer_kwargs,
         )
         request: dict[str, Any] = {

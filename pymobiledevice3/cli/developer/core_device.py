@@ -63,6 +63,7 @@ from pymobiledevice3.remote.core_device.screen_stream import (
 from pymobiledevice3.remote.core_device.vnc_server import VncStreamServer
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.services.crash_reports import CrashReportsManager
+from pymobiledevice3.services.screen_livekit import ScreenLiveKitOptions, serve_livekit
 from pymobiledevice3.usbmux import select_device
 from pymobiledevice3.utils import try_decode
 
@@ -1376,6 +1377,80 @@ async def core_device_display_serve_web(
         compensate=compensate,
     )
     await server.serve()
+
+
+@display_cli.command("serve-livekit")
+@async_command
+async def core_device_display_serve_livekit(
+    service_provider: RSDServiceProviderDep,
+    livekit_url: Annotated[
+        str, typer.Option("--livekit-url", envvar="PYMOBILEDEVICE3_LIVEKIT_URL", help="LiveKit server URL")
+    ],
+    token_file: Annotated[
+        Path,
+        typer.Option(
+            "--token-file",
+            envvar="PYMOBILEDEVICE3_LIVEKIT_TOKEN_FILE",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+            help="File containing the publish-only LiveKit JWT",
+        ),
+    ],
+    publisher: Annotated[
+        Path,
+        typer.Option(
+            "--publisher",
+            envvar="PYMOBILEDEVICE3_LIVEKIT_PUBLISHER",
+            exists=True,
+            file_okay=True,
+            dir_okay=False,
+            resolve_path=True,
+            help="Built screen-publisher executable",
+        ),
+    ],
+    display_id: Annotated[Optional[int], typer.Option("--display-id", help=DISPLAY_ID_HELP)] = None,
+    bind: Annotated[str, typer.Option("--bind", help="HTTP viewer bind address; loopback by default")] = "127.0.0.1",
+    http_port: Annotated[
+        int, typer.Option("--http-port", min=0, max=65535, help="Viewer port; 0 selects a free port")
+    ] = 8080,
+    password: Annotated[Optional[str], typer.Option("--password", help=PASSWORD_HELP)] = None,
+    https: Annotated[bool, typer.Option("--https", help="Use the source's self-signed HTTPS certificate")] = False,
+    control_socket_dir: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--control-socket-dir",
+            file_okay=False,
+            resolve_path=True,
+            help="Serve input on an AF_UNIX socket named for the connected UDID in a private directory (Unix only)",
+        ),
+    ] = None,
+    bitrate_cap: Annotated[
+        int,
+        typer.Option(
+            "--bitrate-cap",
+            envvar="PYMOBILEDEVICE3_LIVEKIT_BITRATE_CAP",
+            min=0,
+            help="Primary video bitrate cap in bps; 0 disables it",
+        ),
+    ] = 1_000_000,
+) -> None:
+    """Publish the screen to LiveKit (iOS 27+), until Ctrl+C."""
+    await serve_livekit(
+        service_provider,
+        ScreenLiveKitOptions(
+            livekit_url=livekit_url,
+            token_file=token_file,
+            publisher=publisher,
+            display_id=display_id,
+            bind=bind,
+            http_port=http_port,
+            password=password,
+            https=https,
+            video_bitrate_cap=bitrate_cap,
+            control_socket_dir=control_socket_dir,
+        ),
+    )
 
 
 @display_cli.command("serve-vnc")

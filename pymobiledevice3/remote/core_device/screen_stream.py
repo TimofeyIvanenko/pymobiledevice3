@@ -22,6 +22,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import tempfile
@@ -29,7 +30,7 @@ import time
 import urllib.parse
 import uuid
 from collections import deque
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Generator
 from pathlib import Path
 from typing import Any, Optional, Protocol, cast
 
@@ -86,6 +87,10 @@ _NAMED_BUTTONS: dict[str, tuple[int, int, float]] = {
     "mute": (0x0C, 0xE2, 0.05),
     "siri": (0x0C, 0xCF, 1.0),
 }
+
+_HID_QUEUE_LIMIT = 8
+_HID_COMPLETION_SLOTS = len(_NAMED_BUTTONS) + 2  # button up, keyboard clear, touch release
+_HID_TOUCH_IDLE_SECONDS = 12.0
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +297,7 @@ _CLIPBOARD_MAX_BODY = 32 * 1024 * 1024
 # visit and remember the override after the user accepts it. (ed25519 was
 # tried first and produced "connection unexpectedly closed" errors in some
 # Chrome/Safari builds -- ed25519 server certs are still spotty in 2026.)
-def _build_self_signed_ssl_context(bind: str) -> ssl.SSLContext:
+def _build_self_signed_ssl_context(bind: str) -> tuple[ssl.SSLContext, bytes]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pymobiledevice3 serve-web")])
     san_entries: list[x509.GeneralName] = [
@@ -358,7 +363,7 @@ def _build_self_signed_ssl_context(bind: str) -> ssl.SSLContext:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
-    return ctx
+    return ctx, cert_pem
 
 
 # ---------------------------------------------------------------------------
@@ -665,8 +670,17 @@ class ScreenStreamServer:
         rctl_enabled: bool = False,
         motion_idr: bool = True,
         compensate: bool = True,
+        video_bitrate_cap: int = 0,
+        control_socket_dir: Optional[Path] = None,
     ) -> None:
         self._rsd = rsd
+        self._control_socket_dir = control_socket_dir
+        if video_bitrate_cap < 0:
+            raise ValueError("video bitrate cap cannot be negative")
+        self._video_bitrate_cap = video_bitrate_cap
+        self.http_ready = asyncio.Event()
+        self.http_address: Optional[tuple[str, int]] = None
+        self.https_certificate: Optional[bytes] = None
         # Viewer-side resolution-collapse compensation (--compensate, default
         # on): injected into viewer.js; the browser detects the shrunk content
         # rectangle and stretches it to fill the canvas. Server-side flag only
@@ -829,8 +843,11 @@ class ScreenStreamServer:
         # dispatches them via the XPC connection. This decouples HTTP
         # handling latency from device-write latency so a touch flood
         # can't starve the stream-broadcast loop.
-        self._hid_queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue()
+        self._hid_queue: asyncio.Queue[tuple[str, bytes]] = asyncio.Queue(
+            maxsize=_HID_QUEUE_LIMIT + _HID_COMPLETION_SLOTS
+        )
         self._hid_worker_task: Optional[asyncio.Task[None]] = None
+        self._hid_touch: Optional[tuple[int, int, float]] = None  # x, y, expires_at
 
         # Liveness bookkeeping for the stall watchdog. ``_last_packet_t`` is the last
         # datagram (RTP or RTCP) the device sent on the video session and
@@ -1671,6 +1688,7 @@ class ScreenStreamServer:
                 client_session_id=self._shared_session_id,
                 allow_rtcp_fb=self._allow_rtcp_fb,
                 ltrp_enabled=self._ltrp_enabled,
+                bitrate_cap=self._video_bitrate_cap,
             )
             sid = answer["connection"]["options"]["avcMediaStreamOptionClientSessionID"]["uuid"]
             if not isinstance(sid, uuid.UUID):
@@ -1854,6 +1872,7 @@ class ScreenStreamServer:
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._hid_queue.get_nowait()
         async with self._hid_lock:
+            self._hid_touch = None
             if self._uhs is not None:
                 with contextlib.suppress(Exception):
                     await self._uhs.close()
@@ -1870,6 +1889,24 @@ class ScreenStreamServer:
             # one against the new stream on the next /key.
             self._kb_service_id = None
 
+    async def _next_hid_request(self) -> tuple[str, bytes]:
+        while True:
+            touch = self._hid_touch
+            if touch is None:
+                return await self._hid_queue.get()
+            if not self._hid_queue.empty():
+                return self._hid_queue.get_nowait()
+            x, y, expires_at = touch
+            try:
+                return await asyncio.wait_for(self._hid_queue.get(), timeout=expires_at - time.monotonic())
+            except asyncio.TimeoutError:
+                # A request admitted as the timer expired still goes first.
+                # A replaced stream may also have cleared the old contact.
+                if not self._hid_queue.empty() or touch is not self._hid_touch:
+                    continue
+                self._hid_touch = (x, y, time.monotonic() + _HID_TOUCH_IDLE_SECONDS)
+                return "/touch", json.dumps({"type": "release", "x": x, "y": y}).encode()
+
     async def _hid_worker(self) -> None:
         """Single consumer that serially dispatches queued HID requests so
         order is preserved and HTTP handlers can return 200 immediately.
@@ -1877,7 +1914,7 @@ class ScreenStreamServer:
         logger.info("hid worker started")
         try:
             while True:
-                path, body = await self._hid_queue.get()
+                path, body = await self._next_hid_request()
                 try:
                     if self._uhs is None or self._indigo is None:
                         await self._ensure_hid()
@@ -1918,19 +1955,22 @@ class ScreenStreamServer:
             y = int(data["y"])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return 400, f"invalid touch request: {exc}".encode()
+        if op not in {"contact", "release", "tap"}:
+            return 400, f"unknown touch type {op!r}".encode()
         await self._ensure_hid()
         assert self._uhs is not None and self._touch_service_id is not None
         service_id = self._touch_service_id
-        if op == "contact":
+        if op != "release":
+            if self._control_socket_dir is not None:
+                # Keep a contact recoverable even if the device received it
+                # but the send subsequently failed.
+                self._hid_touch = (x, y, time.monotonic() + _HID_TOUCH_IDLE_SECONDS)
             await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, service_id=service_id)
-        elif op == "release":
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
-        elif op == "tap":
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, service_id=service_id)
+            if op == "contact":
+                return 200, b"ok"
             await asyncio.sleep(0.05)
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
-        else:
-            return 400, f"unknown touch type {op!r}".encode()
+        await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
+        self._hid_touch = None
         return 200, b"ok"
 
     async def _ensure_keyboard(self) -> None:
@@ -2031,6 +2071,31 @@ class ScreenStreamServer:
             b"Connection: close\r\n\r\n" + body
         )
 
+    def _enqueue_hid(self, path: str, body: bytes) -> bool:
+        pending = self._hid_queue.qsize()
+        limit = _HID_QUEUE_LIMIT
+        if pending >= limit:
+            try:
+                payload = json.loads(body)
+            except ValueError:
+                return False
+            if not isinstance(payload, dict):
+                return False
+            data = cast(dict[str, Any], payload)
+
+            # Let an existing gesture finish even when ordinary input is
+            # backlogged. Other controls cannot take the last touch slot.
+            if path == "/touch" and data.get("type") == "release":
+                limit = self._hid_queue.maxsize
+            elif (path == "/button" and data.get("state") == "up" and str(data.get("name")) in _NAMED_BUTTONS) or (
+                path == "/key" and data.get("usages", []) == []
+            ):
+                limit = self._hid_queue.maxsize - 1
+        if pending >= limit:
+            return False
+        self._hid_queue.put_nowait((path, body))
+        return True
+
     @staticmethod
     async def _read_body(reader: asyncio.StreamReader, headers: dict[str, str], limit: int = 65536) -> bytes:
         try:
@@ -2121,6 +2186,47 @@ class ScreenStreamServer:
                 )
 
     # ----- HTTP request handler ---------------------------------------------
+    @contextlib.contextmanager
+    def _control_socket(self) -> Generator[Optional[Path], None, None]:
+        directory = self._control_socket_dir
+        if directory is None:
+            yield None
+            return
+
+        import fcntl
+
+        udid = self._rsd.udid
+        if not udid or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", udid):
+            raise ValueError("the connected device has no valid UDID")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mode = directory.stat()
+        if mode.st_uid != os.getuid() or mode.st_mode & 0o077:
+            raise ValueError("the control socket directory must be private to the service user")
+
+        socket_path = directory / f"{udid.lower()}.sock"
+        # asyncio may replace an existing Unix socket. Lock before starting the
+        # device session and hold ownership through listener cleanup.
+        with socket_path.with_suffix(".source.lock").open("a") as owner:
+            fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield socket_path
+
+    async def _close_http(self, listeners: list[asyncio.Server], control_socket: Optional[Path]) -> None:
+        for listener in listeners:
+            listener.close()
+        # Connections accepted just before close can register their tasks here.
+        await asyncio.sleep(0)
+        handlers = [task for task in self._http_tasks if not task.done()]
+        for task in handlers:
+            task.cancel()
+        if handlers:
+            await asyncio.wait(handlers, timeout=2.0)
+        for listener in listeners:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(listener.wait_closed(), timeout=2.0)
+        # Python before 3.13 does not unlink sockets on listener close.
+        if control_socket is not None and len(listeners) == 2:
+            control_socket.unlink(missing_ok=True)
+
     async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
         assert task is not None
@@ -2166,21 +2272,32 @@ class ScreenStreamServer:
             # the server must still route "/?compensate=0" to the index page.
             path = target.split("?", 1)[0]
 
+            if self._control_socket_dir is not None:
+                local = writer.get_extra_info("socket").family == socket.AF_UNIX
+                if not local and (method, path) not in {("GET", "/codec"), ("GET", "/stream.bin"), ("POST", "/pli")}:
+                    _respond(writer, b"403 Route Requires Local Control Socket")
+                    await writer.drain()
+                    return
+                if local and not self.http_ready.is_set():
+                    _respond(writer, b"503 Input Source Not Ready")
+                    await writer.drain()
+                    return
+
             if method == "POST" and path in ("/touch", "/button", "/key"):
                 body = await self._read_body(reader, headers)
-                logger.debug("enqueue %s body=%r conn=%s", path, body[:80], headers.get("connection", "?"))
-                # Fire-and-forget: drop into the queue and answer 200 NOW.
-                # The single HID worker will dispatch in order without
-                # blocking the HTTP-server loop or starving the stream
-                # broadcast.
-                self._hid_queue.put_nowait((path, body))
+                # The single HID worker dispatches in order. Report whether
+                # the request was admitted without waiting for the device.
+                queued = self._enqueue_hid(path, body)
+                status = b"200 OK" if queued else b"429 Too Many Requests"
+                reply = b"ok" if queued else b"input queue is full"
+                logger.debug("HID %s queued=%s body=%r", path, queued, body[:80])
                 keep_alive = headers.get("connection", "").lower() != "close"
                 conn_hdr = b"keep-alive" if keep_alive else b"close"
                 writer.write(
-                    b"HTTP/1.1 200 OK\r\n"
+                    b"HTTP/1.1 " + status + b"\r\n"
                     b"Content-Type: text/plain\r\n"
-                    b"Content-Length: 2\r\n"
-                    b"Connection: " + conn_hdr + b"\r\n\r\nok"
+                    b"Content-Length: " + str(len(reply)).encode() + b"\r\n"
+                    b"Connection: " + conn_hdr + b"\r\n\r\n" + reply
                 )
                 await writer.drain()
                 if not keep_alive:
@@ -3080,8 +3197,18 @@ class ScreenStreamServer:
                 raise
             logger.warning("eager video start failed (will retry on first /codec)", exc_info=True)
 
-    async def serve(self) -> None:
+    async def serve(self, *, stop_event: Optional[asyncio.Event] = None) -> None:
         """Run the HTTP server until cancelled / Ctrl-C."""
+        with self._control_socket() as control_socket:
+            async with contextlib.AsyncExitStack() as http:
+                await self._serve(http, control_socket, stop_event)
+
+    async def _serve(
+        self,
+        http: contextlib.AsyncExitStack,
+        control_socket: Optional[Path],
+        stop_event: Optional[asyncio.Event],
+    ) -> None:
         # Checked up front: the eager start below swallows every other failure, which on an older
         # device would serve a viewer that stays black
         require_video_stream_support(self._rsd)
@@ -3089,55 +3216,38 @@ class ScreenStreamServer:
         # there is nothing to retry into
         await require_service(self._rsd, DisplayService.SERVICE_NAME)
         await self._resolve_display()
-        # Preflight the device-side stream before binding the HTTP server. If
-        # the camera or microphone is in use there is nothing to serve, so fail
-        # fast with a clean, actionable error (a non-zero exit, no traceback)
-        # instead of standing up a server that could only ever return errors.
-        # Any other start failure is non-fatal: serve anyway and bring the
-        # stream up lazily; a wedged device just delays the warm start.
-        try:
-            await asyncio.wait_for(self._eager_stream_start(), timeout=25.0)
-        except asyncio.TimeoutError:
-            logger.warning("initial stream start timed out; serving anyway (will retry lazily)")
-        except CoreDeviceError as e:
-            # _eager_stream_start only re-raises the camera/microphone-in-use
-            # case; everything else it logs and swallows so we still serve.
-            raise CoreDeviceError(MEDIA_IN_USE_MESSAGE, code=e.code) from None
-
-        ssl_ctx = _build_self_signed_ssl_context(self._bind) if self._https else None
+        ssl_ctx: Optional[ssl.SSLContext] = None
+        if self._https:
+            ssl_ctx, self.https_certificate = await asyncio.to_thread(_build_self_signed_ssl_context, self._bind)
+        listeners: list[asyncio.Server] = []
+        http.push_async_callback(self._close_http, listeners, control_socket)
+        # Bind both sockets before starting media. Accept clients only after
+        # device preflight so a partial start leaves no working listener.
         http_server = await asyncio.start_server(
             self._handle_http,
             self._bind,
             self._http_port,
             ssl=ssl_ctx,
+            start_serving=False,
         )
-        watchdog = asyncio.create_task(self._stall_watchdog())
-        decoder_refresh = asyncio.create_task(self._decoder_refresh_loop())
-        self._rctl_task = asyncio.create_task(self._rctl_feedback_loop())
-        self._keep_awake_task = asyncio.create_task(self._keep_awake_loop())
-        self._display_monitor_task = asyncio.create_task(self._display_monitor_loop())
-        # Eagerly start the HID worker so queued /touch requests are
-        # processed even before the device-stream is fully up. The video/audio
-        # streams were already brought up by the preflight above.
-        self._hid_worker_task = asyncio.create_task(self._hid_worker())
+        listeners.append(http_server)
+        if control_socket is not None:
+            listener = await asyncio.start_unix_server(self._handle_http, path=control_socket, start_serving=False)
+            listeners.append(listener)
 
         # Install signal handlers so Ctrl-C / SIGTERM trigger an
         # orderly, fast shutdown instead of waiting for blocked RPCs.
         # On Windows add_signal_handler isn't supported -- fall back to
         # the default KeyboardInterrupt-raising behaviour.
         loop = asyncio.get_running_loop()
-        stop_event = asyncio.Event()
+        owns_stop_event = stop_event is None
+        if stop_event is None:
+            stop_event = asyncio.Event()
 
         def _request_stop():
             if not stop_event.is_set():
                 logger.info("shutting down...")
                 stop_event.set()
-
-        for signame in ("SIGINT", "SIGTERM"):
-            with contextlib.suppress(NotImplementedError, AttributeError):
-                import signal
-
-                loop.add_signal_handler(getattr(signal, signame), _request_stop)
 
         async def _bounded(coro: Awaitable[Any], label: str, timeout: float = 3.0) -> None:
             """Run an async cleanup step with a hard timeout so a hung
@@ -3154,15 +3264,48 @@ class ScreenStreamServer:
                 else:
                     logger.exception("shutdown: %s raised", label)
 
-        # Run the server until stop_event fires. Spawn serve_forever() as a
-        # background task so we can cancel it cheaply from the signal path
-        # without awaiting it -- awaiting a cancelled serve_forever() with
-        # active connection handlers can wedge the shutdown indefinitely
-        # (the straggler cancel at the end of this function mops it up).
-        serve_task = asyncio.create_task(http_server.serve_forever(), name="serve_forever")
+        background_tasks: list[asyncio.Task[None]] = []
+        media_preflight_completed = False
         try:
+            # Preflight before accepting clients. A camera/microphone in use
+            # is fatal. Other failures can retry lazily once clients connect.
+            try:
+                await asyncio.wait_for(self._eager_stream_start(), timeout=25.0)
+            except asyncio.TimeoutError:
+                logger.warning("initial stream start timed out; serving anyway (will retry lazily)")
+            except CoreDeviceError as e:
+                raise CoreDeviceError(MEDIA_IN_USE_MESSAGE, code=e.code) from None
+            media_preflight_completed = True
+            for listener in listeners:
+                await listener.start_serving()
+
+            address = http_server.sockets[0].getsockname()
+            self.http_address = (address[0], address[1])
+            self._rctl_task = asyncio.create_task(self._rctl_feedback_loop())
+            self._keep_awake_task = asyncio.create_task(self._keep_awake_loop())
+            self._display_monitor_task = asyncio.create_task(self._display_monitor_loop())
+            background_tasks.extend((
+                asyncio.create_task(self._stall_watchdog()),
+                asyncio.create_task(self._decoder_refresh_loop()),
+                self._rctl_task,
+                self._keep_awake_task,
+                self._display_monitor_task,
+            ))
+            self._hid_worker_task = asyncio.create_task(self._hid_worker())
+            for signame in ("SIGINT", "SIGTERM") if owns_stop_event else ():
+                with contextlib.suppress(NotImplementedError, AttributeError):
+                    import signal
+
+                    loop.add_signal_handler(getattr(signal, signame), _request_stop)
+
+            self.http_ready.set()
             scheme = "https" if self._https else "http"
-            logger.info(f"Open {scheme}://{self._bind}:{self._http_port}/ in Safari/Chrome. Ctrl-C to stop.")
+            host, port = self.http_address
+            host = f"[{host}]" if ":" in host else host
+            if control_socket is None:
+                logger.info("Open %s://%s:%d/ in Safari/Chrome. Ctrl-C to stop.", scheme, host, port)
+            else:
+                logger.info("Media source listening on %s://%s:%d", scheme, host, port)
             stop_task = asyncio.create_task(stop_event.wait())
             disconnect_task = asyncio.create_task(self._device_disconnected.wait())
             try:
@@ -3173,51 +3316,19 @@ class ScreenStreamServer:
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
-            if not serve_task.done():
-                serve_task.cancel()
-            logger.debug("shutdown: cancelling watchdog")
-            watchdog.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await watchdog
-            self._rctl_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._rctl_task
-            decoder_refresh.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await decoder_refresh
-            self._keep_awake_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._keep_awake_task
-            self._display_monitor_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._display_monitor_task
-            # Close the HTTP listener first so no new connections come in
-            # while we tear the device-side streams down.
-            logger.debug("shutdown: closing HTTP server")
-            http_server.close()
-            # Stop the connection handlers before tearing the device side down. A
-            # live one (an idle keep-alive /touch connection, a /stream.bin blocked
-            # in queue.get()) could otherwise bring back what the steps below stop,
-            # such as the HID worker through _ensure_hid(), with nothing left to
-            # stop it again. One loop tick first, so a connection accepted just
-            # before the close has registered its handler.
-            await asyncio.sleep(0)
-            handlers = [t for t in self._http_tasks if not t.done()]
-            if handlers:
-                logger.debug("shutdown: cancelling %d connection handler(s)", len(handlers))
-                for t in handlers:
-                    t.cancel()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait(handlers, timeout=2.0)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(http_server.wait_closed(), timeout=2.0)
+            self.http_ready.clear()
+            # Stop handlers before tearing down the device-side services.
+            await http.aclose()
+            for task in background_tasks:
+                task.cancel()
+            await asyncio.gather(*background_tasks, return_exceptions=True)
             logger.debug("shutdown: stopping HID")
             await _bounded(self._stop_hid(), "_stop_hid")
             task = self._hid_worker_task
             self._hid_worker_task = None
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
             # _stop_active_stream / _stop_audio_stream only cancel our local
             # tasks and close the RemoteXPC connections that started the
@@ -3240,7 +3351,7 @@ class ScreenStreamServer:
             # assertion, and clears the screen-sharing indicator, so the device
             # is no longer "observed remotely" and its camera/microphone are
             # freed. (Nothing to release on a device that is gone.)
-            if not self._device_disconnected.is_set():
+            if media_preflight_completed and not self._device_disconnected.is_set():
                 logger.debug("shutdown: releasing device media session")
                 await _bounded(DisplayService.stop_all_streams(self._rsd), "stop_all_streams", timeout=6.0)
             # Close the accessibility audit rather than leaving its DTX reader
@@ -3251,12 +3362,11 @@ class ScreenStreamServer:
             await _bounded(self._stop_clipboard_monitor(), "_stop_clipboard_monitor")
             logger.debug("shutdown: closing accessibility audit")
             await _bounded(self._stop_accessibility(), "_stop_accessibility")
-            # Cancel what is left of this server: serve_forever(), PLIs in
-            # flight, and any handler the pass above did not get to finish.
+            # Cancel PLIs in flight and any handler the pass above did not get to finish.
             # Left alone they hold the asyncio loop alive and the process
             # never exits. Only this server's tasks: the loop also runs the
             # caller's, such as its device tunnel.
-            stragglers = [t for t in (serve_task, *self._http_tasks, *self._pli_tasks) if not t.done()]
+            stragglers = [t for t in (*self._http_tasks, *self._pli_tasks) if not t.done()]
             if stragglers:
                 logger.debug("shutdown: cancelling %d straggler task(s)", len(stragglers))
                 for t in stragglers:
