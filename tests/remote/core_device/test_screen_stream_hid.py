@@ -248,6 +248,75 @@ async def test_failed_source_start_closes_listeners_and_accepted_peers(
             obstruction.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", [False, True])
+async def test_media_reset_waits_for_button_press_without_hanging(device_source, monkeypatch, stall):
+    server = device_source
+    sent = []
+    first_down = asyncio.Event()
+
+    class UniversalHID:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def touchscreen_service_id(self, _display_id):
+            return 5
+
+        async def close(self):
+            pass
+
+    class IndigoHID:
+        instances = 0
+
+        def __init__(self, _rsd):
+            IndigoHID.instances += 1
+            self.instance = IndigoHID.instances
+
+        async def connect(self):
+            pass
+
+        async def send_button(self, _page, _code, state):
+            sent.append((self.instance, state))
+            if self.instance == 1 and state == screen_stream.HID_BUTTON_STATE_DOWN:
+                first_down.set()
+                if stall:
+                    await asyncio.Event().wait()
+
+        async def close(self):
+            sent.append((self.instance, "closed"))
+
+    monkeypatch.setattr(screen_stream, "UniversalHIDServiceService", UniversalHID)
+    monkeypatch.setattr(screen_stream, "IndigoHIDService", IndigoHID)
+    if stall:
+        monkeypatch.setattr(screen_stream, "_HID_BUTTON_TIMEOUT_SECONDS", 0.25)
+
+    command = b'{"name":"home","state":"press"}'
+    first = asyncio.create_task(server._handle_button(command))
+    try:
+        await asyncio.wait_for(first_down.wait(), 0.5)
+        await asyncio.wait_for(server._stop_hid(), 0.75)
+        if stall:
+            with pytest.raises(asyncio.TimeoutError):
+                await first
+            assert sent == [(1, screen_stream.HID_BUTTON_STATE_DOWN), (1, "closed")]
+        else:
+            assert await first == (200, b"ok")
+            assert sent == [
+                (1, screen_stream.HID_BUTTON_STATE_DOWN),
+                (1, screen_stream.HID_BUTTON_STATE_UP),
+                (1, "closed"),
+            ]
+        assert await server._handle_button(command) == (200, b"ok")
+        assert sent[-2:] == [(2, screen_stream.HID_BUTTON_STATE_DOWN), (2, screen_stream.HID_BUTTON_STATE_UP)]
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        await server._stop_hid()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="private control sockets require POSIX")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual_release", [False, True])

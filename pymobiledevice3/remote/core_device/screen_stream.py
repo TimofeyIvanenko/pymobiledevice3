@@ -91,6 +91,7 @@ _NAMED_BUTTONS: dict[str, tuple[int, int, float]] = {
 _HID_QUEUE_LIMIT = 8
 _HID_COMPLETION_SLOTS = len(_NAMED_BUTTONS) + 2  # button up, keyboard clear, touch release
 _HID_TOUCH_IDLE_SECONDS = 12.0
+_HID_BUTTON_TIMEOUT_SECONDS = 3.0
 
 logger = logging.getLogger(__name__)
 
@@ -1845,21 +1846,24 @@ class ScreenStreamServer:
     async def _ensure_hid(self) -> None:
         """Lazily open the HID services + worker on first input event."""
         async with self._hid_lock:
-            if self._uhs is None:
-                uhs = UniversalHIDServiceService(self._rsd)
-                await uhs.connect()
-                self._uhs = uhs
-            if self._touch_service_id is None:
-                self._touch_service_id = await self._uhs.touchscreen_service_id(self._display_unique_id)
-                logger.info(
-                    "touch input -> touchscreen _ServiceID %d (display %d)", self._touch_service_id, self._display_id
-                )
-            if self._indigo is None:
-                indigo = IndigoHIDService(self._rsd)
-                await indigo.connect()
-                self._indigo = indigo
-            if self._hid_worker_task is None or self._hid_worker_task.done():
-                self._hid_worker_task = asyncio.create_task(self._hid_worker())
+            await self._ensure_hid_locked()
+
+    async def _ensure_hid_locked(self) -> None:
+        if self._uhs is None:
+            uhs = UniversalHIDServiceService(self._rsd)
+            await uhs.connect()
+            self._uhs = uhs
+        if self._touch_service_id is None:
+            self._touch_service_id = await self._uhs.touchscreen_service_id(self._display_unique_id)
+            logger.info(
+                "touch input -> touchscreen _ServiceID %d (display %d)", self._touch_service_id, self._display_id
+            )
+        if self._indigo is None:
+            indigo = IndigoHIDService(self._rsd)
+            await indigo.connect()
+            self._indigo = indigo
+        if self._hid_worker_task is None or self._hid_worker_task.done():
+            self._hid_worker_task = asyncio.create_task(self._hid_worker())
 
     async def _stop_hid(self) -> None:
         # Drain pending requests so the new stream context doesn't get
@@ -2020,20 +2024,26 @@ class ScreenStreamServer:
         if name not in _NAMED_BUTTONS:
             return 400, f"unknown button {name!r}".encode()
         usage_page, usage_code, hold_seconds = _NAMED_BUTTONS[name]
-        await self._ensure_hid()
-        assert self._indigo is not None
-        if state == "press":
-            await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_DOWN)
-            # Hold matters: a 70 µs DOWN→UP gap (no sleep) is treated as
-            # bounce-noise, and Siri needs ~1.0 s to start listening.
-            await asyncio.sleep(hold_seconds)
-            await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_UP)
-        elif state == "down":
-            await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_DOWN)
-        elif state == "up":
-            await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_UP)
-        else:
+        if state not in {"press", "down", "up"}:
             return 400, f"unknown button state {state!r}".encode()
+
+        # Closing an Indigo session during a press can lose the button-up.
+        async with self._hid_lock:
+            await self._ensure_hid_locked()
+            indigo = self._indigo
+            assert indigo is not None
+
+            async def send_button() -> None:
+                if state in {"press", "down"}:
+                    await indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_DOWN)
+                if state == "press":
+                    # A 70 µs DOWN→UP gap is treated as bounce-noise. Siri needs ~1 s.
+                    await asyncio.sleep(hold_seconds)
+                if state in {"press", "up"}:
+                    await indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_UP)
+
+            # A wedged HID write must still let media teardown take the lock.
+            await asyncio.wait_for(send_button(), timeout=_HID_BUTTON_TIMEOUT_SECONDS)
         return 200, b"ok"
 
     def _refuse_request(self, headers: dict[str, str]) -> Optional[bytes]:
