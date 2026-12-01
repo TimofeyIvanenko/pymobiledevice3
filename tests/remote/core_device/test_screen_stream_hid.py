@@ -305,3 +305,32 @@ async def test_idle_touch_ends_at_the_source_after_queued_input(
         stop.set()
         finish_contact.set()
         await asyncio.wait_for(serving, 5)
+
+
+@pytest.mark.asyncio
+async def test_release_with_no_coordinates_uses_only_the_active_touch(tmp_path, monkeypatch):
+    server = ScreenStreamServer(
+        RemoteServiceDiscoveryService(("127.0.0.1", 0)),
+        control_socket_dir=tmp_path,
+    )
+    events = []
+
+    class HID:
+        async def send_touchscreen(self, state, x, y, *, service_id):
+            events.append((state, x, y, service_id))
+
+    async def ensure_hid():
+        monkeypatch.setattr(server, "_uhs", HID())
+        server._touch_service_id = 5
+
+    monkeypatch.setattr(server, "_ensure_hid", ensure_hid)
+    assert await server._handle_touch(b'{"type":"release"}') == (200, b"ok")
+    assert not events
+    assert await server._handle_touch(b'{"type":"contact","x":120,"y":42}') == (200, b"ok")
+    assert await server._handle_touch(b'{"type":"release"}') == (200, b"ok")
+    assert await server._handle_touch(b'{"type":"release"}') == (200, b"ok")
+    assert events == [
+        (TOUCHSCREEN_STATE_CONTACT, 120, 42, 5),
+        (TOUCHSCREEN_STATE_RELEASE, 120, 42, 5),
+    ]
+    assert (await server._handle_touch(b'{"type":"release","x":120}'))[0] == 400

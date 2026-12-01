@@ -1941,7 +1941,7 @@ class ScreenStreamServer:
 
         ``type`` is one of:
           - ``"contact"``  → CONTACT (in-contact sample at x, y)
-          - ``"release"``  → RELEASE (lift the touch at x, y)
+          - ``"release"``  → RELEASE (lift at x, y or the last active point if both are omitted)
           - ``"tap"``      → CONTACT + brief sleep + RELEASE at the same point
 
         Drags are just a stream of ``"contact"`` updates ending in ``"release"``
@@ -1951,8 +1951,13 @@ class ScreenStreamServer:
         try:
             data = json.loads(body)
             op = str(data["type"])
-            x = int(data["x"])
-            y = int(data["y"])
+            if op == "release" and "x" not in data and "y" not in data:
+                if self._hid_touch is None:
+                    return 200, b"ok"
+                x, y, _ = self._hid_touch
+            else:
+                x = int(data["x"])
+                y = int(data["y"])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return 400, f"invalid touch request: {exc}".encode()
         if op not in {"contact", "release", "tap"}:

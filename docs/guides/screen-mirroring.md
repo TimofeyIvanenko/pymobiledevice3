@@ -119,6 +119,8 @@ serving the same physical device so the source can prevent concurrent listeners.
 In this Unix socket mode the source finishes a held touch after 12 seconds without another
 contact once the input queue drains. This also covers a local controller that disappears
 without sending a release. A release already queued is processed first.
+A `/touch` release can omit both `x` and `y` to lift the active touch at its last
+position. The release has no effect when no touch is held.
 
 The device stream is passed through without full video decoding or transcoding on the host.
 The helper uses these video policies:
