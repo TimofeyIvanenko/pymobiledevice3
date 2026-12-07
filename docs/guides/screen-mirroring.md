@@ -116,6 +116,12 @@ owned by the service user and mode `0700`. The source accepts `/touch`, `/button
 serves the publisher's video and keyframe requests. Use the same directory for processes
 serving the same physical device so the source can prevent concurrent listeners.
 
+For a system action, send one `POST /button` with `{"name": "control-center", "state": "press"}`.
+Use `app-switcher` for a double Home press, `control-center` for Globe-C, `notifications` for Globe-N,
+and `screenshot` to save a screenshot on the device. `home` and `lock` send the Home and sleep/wake buttons.
+The [iPhone keyboard guide](https://support.apple.com/guide/iphone/ipha4375873f/ios) lists the default
+system shortcuts and their accessibility settings.
+
 In this Unix socket mode the source finishes a held touch after 12 seconds without another
 contact once the input queue drains. This also covers a local controller that disappears
 without sending a release. A release already queued is processed first.

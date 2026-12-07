@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Generator
 from pathlib import Path
 from typing import Any, Optional, Protocol, cast
 
@@ -53,6 +53,8 @@ from pymobiledevice3.remote.core_device.display_service import (
 from pymobiledevice3.remote.core_device.hid_service import (
     HID_BUTTON_STATE_DOWN,
     HID_BUTTON_STATE_UP,
+    KEY_C,
+    KEY_N,
     TOUCHSCREEN_STATE_CONTACT,
     TOUCHSCREEN_STATE_RELEASE,
     IndigoHIDService,
@@ -86,7 +88,12 @@ _NAMED_BUTTONS: dict[str, tuple[int, int, float]] = {
     "volume-down": (0x0C, 0xEA, 0.05),
     "mute": (0x0C, 0xE2, 0.05),
     "siri": (0x0C, 0xCF, 1.0),
+    "screenshot": (0x0C, 0x65, 0.05),
 }
+
+# iPhone Full Keyboard Access commands, using the Globe key on an external keyboard.
+_GLOBE_SHORTCUTS = {"control-center": KEY_C, "notifications": KEY_N}
+_GLOBE_KEY = (0x0C, 0x029D)  # Consumer / AC Keyboard Layout Select
 
 _HID_QUEUE_LIMIT = 8
 _HID_COMPLETION_SLOTS = len(_NAMED_BUTTONS) + 2  # button up, keyboard clear, touch release
@@ -640,6 +647,21 @@ def _respond(
     if no_store:
         head += b"Cache-Control: no-store\r\n"
     writer.write(head + b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+
+
+async def _press_globe_shortcut(indigo: IndigoHIDService, key: int) -> None:
+    @contextlib.asynccontextmanager
+    async def held(page: int, usage: int) -> AsyncGenerator[None, None]:
+        try:
+            await indigo.send_button(page, usage, HID_BUTTON_STATE_DOWN)
+            yield
+        finally:
+            await asyncio.wait_for(
+                indigo.send_button(page, usage, HID_BUTTON_STATE_UP), timeout=_HID_BUTTON_TIMEOUT_SECONDS
+            )
+
+    async with held(*_GLOBE_KEY), held(0x07, key):
+        await asyncio.sleep(0.05)
 
 
 class ScreenStreamServer:
@@ -2011,9 +2033,8 @@ class ScreenStreamServer:
     async def _handle_button(self, body: bytes) -> tuple[int, bytes]:
         """POST /button — JSON ``{name, state}``.
 
-        ``name`` is one of the keys in :data:`_NAMED_BUTTONS` (home, lock,
-        volume-up, volume-down, mute, siri). ``state`` is one of ``"press"``
-        (default — fires down then up), ``"down"``, ``"up"``.
+        Named hardware buttons accept press, down or up. System shortcuts
+        accept only press and execute as one queued input.
         """
         try:
             data = json.loads(body)
@@ -2021,6 +2042,17 @@ class ScreenStreamServer:
             state = str(data.get("state", "press"))
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return 400, f"invalid button request: {exc}".encode()
+        if name in _GLOBE_SHORTCUTS and state == "press":
+            async with self._hid_lock:
+                await self._ensure_hid_locked()
+                assert self._indigo is not None
+                await asyncio.wait_for(
+                    _press_globe_shortcut(self._indigo, _GLOBE_SHORTCUTS[name]), timeout=_HID_BUTTON_TIMEOUT_SECONDS
+                )
+            return 200, b"ok"
+        double_home = name == "app-switcher" and state == "press"
+        if double_home:
+            name = "home"
         if name not in _NAMED_BUTTONS:
             return 400, f"unknown button {name!r}".encode()
         usage_page, usage_code, hold_seconds = _NAMED_BUTTONS[name]
@@ -2044,6 +2076,9 @@ class ScreenStreamServer:
 
             # A wedged HID write must still let media teardown take the lock.
             await asyncio.wait_for(send_button(), timeout=_HID_BUTTON_TIMEOUT_SECONDS)
+            if double_home:
+                await asyncio.sleep(0.08)
+                await asyncio.wait_for(send_button(), timeout=_HID_BUTTON_TIMEOUT_SECONDS)
         return 200, b"ok"
 
     def _refuse_request(self, headers: dict[str, str]) -> Optional[bytes]:

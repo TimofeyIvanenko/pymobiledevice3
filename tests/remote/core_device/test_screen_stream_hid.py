@@ -5,6 +5,7 @@ import os
 import socket
 import tempfile
 from pathlib import Path
+from unittest.mock import AsyncMock, call
 
 import httpx
 import pytest
@@ -246,6 +247,35 @@ async def test_failed_source_start_closes_listeners_and_accepted_peers(
             await writer.wait_closed()
         if obstruction is not None:
             obstruction.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "keys"),
+    [
+        ("app-switcher", [(12, 64, 1), (12, 64, 2)] * 2),
+        ("control-center", [(12, 0x29D, 1), (7, 0x06, 1), (7, 0x06, 2), (12, 0x29D, 2)]),
+        ("notifications", [(12, 0x29D, 1), (7, 0x11, 1), (7, 0x11, 2), (12, 0x29D, 2)]),
+        ("screenshot", [(12, 0x65, 1), (12, 0x65, 2)]),
+    ],
+)
+async def test_panel_shortcut_delivers_hid_sequence(device_source, monkeypatch, name, keys):
+    indigo = AsyncMock()
+    monkeypatch.setattr(device_source, "_indigo", indigo)
+    monkeypatch.setattr(device_source, "_ensure_hid_locked", AsyncMock())
+    assert await device_source._handle_button(json.dumps({"name": name, "state": "press"}).encode()) == (200, b"ok")
+    assert indigo.send_button.await_args_list == [call(*event) for event in keys]
+
+
+@pytest.mark.asyncio
+async def test_failed_shortcut_releases_letter_and_globe(device_source, monkeypatch):
+    indigo = AsyncMock()
+    indigo.send_button.side_effect = [None, OSError("link lost"), None, None]
+    monkeypatch.setattr(device_source, "_indigo", indigo)
+    monkeypatch.setattr(device_source, "_ensure_hid_locked", AsyncMock())
+    with pytest.raises(OSError, match="link lost"):
+        await device_source._handle_button(b'{"name": "control-center"}')
+    assert indigo.send_button.await_args_list[-2:] == [call(7, 6, 2), call(12, 0x29D, 2)]
 
 
 @pytest.mark.asyncio
