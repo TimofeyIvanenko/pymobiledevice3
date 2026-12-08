@@ -89,6 +89,7 @@ _NAMED_BUTTONS: dict[str, tuple[int, int, float]] = {
     "mute": (0x0C, 0xE2, 0.05),
     "siri": (0x0C, 0xCF, 1.0),
     "screenshot": (0x0C, 0x65, 0.05),
+    "keyboard": (0x0C, 0x01AE, 0.05),
 }
 
 # iPhone Full Keyboard Access commands, using the Globe key on an external keyboard.

@@ -257,6 +257,7 @@ async def test_failed_source_start_closes_listeners_and_accepted_peers(
         ("control-center", [(12, 0x29D, 1), (7, 0x06, 1), (7, 0x06, 2), (12, 0x29D, 2)]),
         ("notifications", [(12, 0x29D, 1), (7, 0x11, 1), (7, 0x11, 2), (12, 0x29D, 2)]),
         ("screenshot", [(12, 0x65, 1), (12, 0x65, 2)]),
+        ("keyboard", [(12, 0x01AE, 1), (12, 0x01AE, 2)]),
     ],
 )
 async def test_panel_shortcut_delivers_hid_sequence(device_source, monkeypatch, name, keys):

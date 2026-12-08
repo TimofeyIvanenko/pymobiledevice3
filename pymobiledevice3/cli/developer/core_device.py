@@ -680,6 +680,7 @@ class ButtonName(str, Enum):
     MUTE = "mute"
     SIRI = "siri"
     SCREENSHOT = "screenshot"
+    KEYBOARD = "keyboard"
 
     def usage(self) -> tuple[int, int, float]:
         return _NAMED_BUTTONS[self]
@@ -693,6 +694,7 @@ _NAMED_BUTTONS: dict[ButtonName, tuple[int, int, float]] = {
     ButtonName.MUTE: (0x0C, 0xE2, 0.05),  # Consumer / Mute
     ButtonName.SIRI: (0x0C, 0xCF, 1.0),  # Consumer / Voice Command, held to start listening
     ButtonName.SCREENSHOT: (0x0C, 0x65, 0.05),  # Consumer / Snapshot
+    ButtonName.KEYBOARD: (0x0C, 0x01AE, 0.05),  # Consumer / AL Keyboard Layout
 }
 
 

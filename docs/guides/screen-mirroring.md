@@ -118,7 +118,8 @@ serving the same physical device so the source can prevent concurrent listeners.
 
 For a system action, send one `POST /button` with `{"name": "control-center", "state": "press"}`.
 Use `app-switcher` for a double Home press, `control-center` for Globe-C, `notifications` for Globe-N,
-and `screenshot` to save a screenshot on the device. `home` and `lock` send the Home and sleep/wake buttons.
+`screenshot` to save a screenshot on the device, and `keyboard` to show or hide the on-screen keyboard.
+`home` and `lock` send the Home and sleep/wake buttons.
 The [iPhone keyboard guide](https://support.apple.com/guide/iphone/ipha4375873f/ios) lists the default
 system shortcuts and their accessibility settings.
 
