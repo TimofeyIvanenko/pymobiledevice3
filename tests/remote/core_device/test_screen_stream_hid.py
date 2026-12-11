@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, call
 
@@ -29,9 +30,6 @@ async def test_http_hid_backpressure_reserves_touch_release(monkeypatch):
     final_release = asyncio.Event()
     delivered = []
 
-    async def ensure_hid():
-        pass
-
     async def handle_touch(body: bytes):
         payload = json.loads(body)
         if payload == first_contact:
@@ -46,7 +44,6 @@ async def test_http_hid_backpressure_reserves_touch_release(monkeypatch):
         delivered.append(json.loads(body))
         return 200, b"ok"
 
-    monkeypatch.setattr(server, "_ensure_hid", ensure_hid)
     monkeypatch.setattr(server, "_handle_touch", handle_touch)
     monkeypatch.setattr(server, "_handle_button", handle_completion)
     monkeypatch.setattr(server, "_handle_key", handle_completion)
@@ -121,14 +118,10 @@ async def test_local_hid_routes_bind_to_the_connected_device(device_source, cont
     command = {"type": "tap", "x": 50, "y": 60}
     delivered = asyncio.Future()
 
-    async def ensure_hid():
-        pass
-
     async def handle_touch(body):
         delivered.set_result(json.loads(body))
         return 200, b"ok"
 
-    monkeypatch.setattr(server, "_ensure_hid", ensure_hid)
     monkeypatch.setattr(server, "_handle_touch", handle_touch)
     socket_path = control_dir / "test-iphone.sock"
     stop = asyncio.Event()
@@ -262,8 +255,7 @@ async def test_failed_source_start_closes_listeners_and_accepted_peers(
 )
 async def test_panel_shortcut_delivers_hid_sequence(device_source, monkeypatch, name, keys):
     indigo = AsyncMock()
-    monkeypatch.setattr(device_source, "_indigo", indigo)
-    monkeypatch.setattr(device_source, "_ensure_hid_locked", AsyncMock())
+    monkeypatch.setattr(device_source, "_ensure_indigo_locked", AsyncMock(return_value=indigo))
     assert await device_source._handle_button(json.dumps({"name": name, "state": "press"}).encode()) == (200, b"ok")
     assert indigo.send_button.await_args_list == [call(*event) for event in keys]
 
@@ -272,8 +264,7 @@ async def test_panel_shortcut_delivers_hid_sequence(device_source, monkeypatch, 
 async def test_failed_shortcut_releases_letter_and_globe(device_source, monkeypatch):
     indigo = AsyncMock()
     indigo.send_button.side_effect = [None, OSError("link lost"), None, None]
-    monkeypatch.setattr(device_source, "_indigo", indigo)
-    monkeypatch.setattr(device_source, "_ensure_hid_locked", AsyncMock())
+    monkeypatch.setattr(device_source, "_ensure_indigo_locked", AsyncMock(return_value=indigo))
     with pytest.raises(OSError, match="link lost"):
         await device_source._handle_button(b'{"name": "control-center"}')
     assert indigo.send_button.await_args_list[-2:] == [call(7, 6, 2), call(12, 0x29D, 2)]
@@ -374,11 +365,13 @@ async def test_idle_touch_ends_at_the_source_after_queued_input(
         async def close(self):
             pass
 
-    async def ensure_hid():
+    async def ensure_uhs():
+        hid = SimulatedHID()
         device_source._touch_service_id = 5
-        device_source._uhs = SimulatedHID()
+        device_source._uhs = hid
+        return hid, 5
 
-    monkeypatch.setattr(device_source, "_ensure_hid", ensure_hid)
+    monkeypatch.setattr(device_source, "_ensure_uhs", ensure_uhs)
     stop = asyncio.Event()
     serving = asyncio.create_task(device_source.serve(stop_event=stop))
     try:
@@ -419,11 +412,13 @@ async def test_release_with_no_coordinates_uses_only_the_active_touch(tmp_path, 
         async def send_touchscreen(self, state, x, y, *, service_id):
             events.append((state, x, y, service_id))
 
-    async def ensure_hid():
-        monkeypatch.setattr(server, "_uhs", HID())
+    async def ensure_uhs():
+        hid = HID()
+        monkeypatch.setattr(server, "_uhs", hid)
         server._touch_service_id = 5
+        return hid, 5
 
-    monkeypatch.setattr(server, "_ensure_hid", ensure_hid)
+    monkeypatch.setattr(server, "_ensure_uhs", ensure_uhs)
     assert await server._handle_touch(b'{"type":"release"}') == (200, b"ok")
     assert not events
     assert await server._handle_touch(b'{"type":"contact","x":120,"y":42}') == (200, b"ok")
@@ -434,3 +429,178 @@ async def test_release_with_no_coordinates_uses_only_the_active_touch(tmp_path, 
         (TOUCHSCREEN_STATE_RELEASE, 120, 42, 5),
     ]
     assert (await server._handle_touch(b'{"type":"release","x":120}'))[0] == 400
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private control sockets require POSIX")
+@pytest.mark.asyncio
+async def test_hid_services_open_on_demand_and_pace_second_connect(device_source, control_dir, monkeypatch):
+    settle = 0.08
+    monkeypatch.setattr(screen_stream, "_HID_CONNECT_SETTLE_SECONDS", settle)
+    connect_times: dict[str, float] = {}
+    button_done = asyncio.Event()
+    touch_done = asyncio.Event()
+
+    class FakeUHS:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            connect_times["uhs"] = time.monotonic()
+
+        async def touchscreen_service_id(self, _display_id):
+            return 257
+
+        async def send_touchscreen(self, state, x, y, *, service_id):
+            assert service_id == 257
+            if state == TOUCHSCREEN_STATE_CONTACT:
+                touch_done.set()
+
+        async def close(self):
+            pass
+
+    class FakeIndigo:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            connect_times["indigo"] = time.monotonic()
+
+        async def send_button(self, _page, _code, state):
+            if state == screen_stream.HID_BUTTON_STATE_UP:
+                button_done.set()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(screen_stream, "UniversalHIDServiceService", FakeUHS)
+    monkeypatch.setattr(screen_stream, "IndigoHIDService", FakeIndigo)
+
+    stop = asyncio.Event()
+    serving = asyncio.create_task(device_source.serve(stop_event=stop))
+    try:
+        await asyncio.wait_for(device_source.http_ready.wait(), 5)
+        socket_path = control_dir / "test-iphone.sock"
+        async with httpx.AsyncClient(
+            base_url="http://localhost", transport=httpx.AsyncHTTPTransport(uds=str(socket_path))
+        ) as client:
+            # Startup cleanup release with no active touch must not open either HID service.
+            assert (await client.post("/touch", json={"type": "release"})).status_code == 200
+            while not device_source._hid_queue.empty():
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.02)
+            assert connect_times == {}
+
+            # Pressing a button opens only Indigo, not UniversalHIDServiceService.
+            assert (await client.post("/button", json={"name": "home", "state": "press"})).status_code == 200
+            await asyncio.wait_for(button_done.wait(), 5)
+            assert set(connect_times) == {"indigo"}
+
+            # An immediate touch waits for Indigo's virtual HID attach settle window before opening UHS.
+            assert (await client.post("/touch", json={"type": "contact", "x": 100, "y": 200})).status_code == 200
+            await asyncio.wait_for(touch_done.wait(), 5)
+            assert set(connect_times) == {"indigo", "uhs"}
+            assert connect_times["uhs"] - connect_times["indigo"] >= settle * 0.8
+    finally:
+        stop.set()
+        await asyncio.wait_for(serving, 5)
+
+
+@pytest.mark.asyncio
+async def test_touch_first_opens_only_uhs_and_paces_indigo(device_source, monkeypatch):
+    settle = 0.08
+    monkeypatch.setattr(screen_stream, "_HID_CONNECT_SETTLE_SECONDS", settle)
+    connect_times: dict[str, float] = {}
+
+    class FakeUHS:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            connect_times["uhs"] = time.monotonic()
+
+        async def touchscreen_service_id(self, _display_id):
+            return 257
+
+        async def send_touchscreen(self, state, x, y, *, service_id):
+            pass
+
+        async def close(self):
+            pass
+
+    class FakeIndigo:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            connect_times["indigo"] = time.monotonic()
+
+        async def send_button(self, _page, _code, state):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(screen_stream, "UniversalHIDServiceService", FakeUHS)
+    monkeypatch.setattr(screen_stream, "IndigoHIDService", FakeIndigo)
+
+    try:
+        assert await device_source._handle_touch(b'{"type":"contact","x":10,"y":20}') == (200, b"ok")
+        assert set(connect_times) == {"uhs"}
+        assert await device_source._handle_button(b'{"name":"home","state":"down"}') == (200, b"ok")
+        assert set(connect_times) == {"uhs", "indigo"}
+        assert connect_times["indigo"] - connect_times["uhs"] >= settle * 0.8
+    finally:
+        await device_source._stop_hid()
+
+
+@pytest.mark.asyncio
+async def test_keyboard_paces_after_uhs_and_before_indigo(device_source, monkeypatch):
+    settle = 0.08
+    monkeypatch.setattr(screen_stream, "_HID_CONNECT_SETTLE_SECONDS", settle)
+    connect_times: dict[str, float] = {}
+
+    class FakeUHS:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            connect_times["uhs"] = time.monotonic()
+
+        async def touchscreen_service_id(self, _display_id):
+            return 257
+
+        async def create_keyboard_service(self):
+            connect_times["kb"] = time.monotonic()
+            return 300
+
+        async def send_keyboard(self, service_id, usages):
+            assert service_id == 300
+
+        async def close(self):
+            pass
+
+    class FakeIndigo:
+        def __init__(self, _rsd):
+            pass
+
+        async def connect(self):
+            connect_times["indigo"] = time.monotonic()
+
+        async def send_button(self, _page, _code, state):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(screen_stream, "UniversalHIDServiceService", FakeUHS)
+    monkeypatch.setattr(screen_stream, "IndigoHIDService", FakeIndigo)
+
+    try:
+        assert await device_source._handle_key(b'{"usages":[4]}') == (200, b"ok")
+        assert set(connect_times) == {"uhs", "kb"}
+        assert connect_times["kb"] - connect_times["uhs"] >= settle * 0.8
+        assert await device_source._handle_button(b'{"name":"home","state":"down"}') == (200, b"ok")
+        assert set(connect_times) == {"uhs", "kb", "indigo"}
+        assert connect_times["indigo"] - connect_times["kb"] >= settle * 0.8
+    finally:
+        await device_source._stop_hid()

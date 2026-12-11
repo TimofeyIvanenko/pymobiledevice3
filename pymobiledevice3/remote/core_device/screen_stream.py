@@ -100,6 +100,13 @@ _HID_QUEUE_LIMIT = 8
 _HID_COMPLETION_SLOTS = len(_NAMED_BUTTONS) + 2  # button up, keyboard clear, touch release
 _HID_TOUCH_IDLE_SECONDS = 12.0
 _HID_BUTTON_TIMEOUT_SECONDS = 3.0
+# Each HID RemoteXPC connection (universalhidservice or indigo) makes dtuhidd
+# register 5 virtual HID services with backboardd. Opening the second service
+# while backboardd is still reading PrimaryUsagePage and other properties from
+# the first deadlocks dtuhidd/backboardd until Mach copy_property times out
+# (0x10004003), leaving mainTouchscreen with primaryUsagePage=0x0 and silently
+# breaking touches for the rest of the session.
+_HID_CONNECT_SETTLE_SECONDS = 0.5
 
 logger = logging.getLogger(__name__)
 
@@ -744,7 +751,7 @@ class ScreenStreamServer:
         # Clockwise degrees that turn its frames upright (see display_rotation);
         # sent with the decoder config, and as framing type 4 when it changes.
         self._display_rotation = 0
-        # _ServiceID of that touchscreen; resolved lazily by _ensure_hid.
+        # _ServiceID of that touchscreen; resolved lazily by _ensure_uhs.
         self._touch_service_id: Optional[int] = None
         # Set when the stream switches displays: the next keyframe has a
         # different resolution, so the viewer must reconfigure its decoder
@@ -858,6 +865,7 @@ class ScreenStreamServer:
         self._uhs: Optional[UniversalHIDServiceService] = None
         self._indigo: Optional[IndigoHIDService] = None
         self._hid_lock = asyncio.Lock()
+        self._hid_settle_until: float = 0.0
         # _ServiceID dtuhidd assigned to our host-registered virtual
         # keyboard. Lazily filled on the first /key POST.
         self._kb_service_id: Optional[int] = None
@@ -1866,33 +1874,45 @@ class ScreenStreamServer:
         Kept so :meth:`serve` shutdown can call it unconditionally."""
         return None
 
-    async def _ensure_hid(self) -> None:
-        """Lazily open the HID services + worker on first input event."""
-        async with self._hid_lock:
-            await self._ensure_hid_locked()
+    async def _wait_for_hid_attach_locked(self) -> None:
+        remaining = self._hid_settle_until - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
-    async def _ensure_hid_locked(self) -> None:
+    async def _ensure_uhs(self) -> tuple[UniversalHIDServiceService, int]:
+        """Lazily open UniversalHIDServiceService for touch and keyboard input."""
+        async with self._hid_lock:
+            return await self._ensure_uhs_locked()
+
+    async def _ensure_uhs_locked(self) -> tuple[UniversalHIDServiceService, int]:
         if self._uhs is None:
+            await self._wait_for_hid_attach_locked()
             uhs = UniversalHIDServiceService(self._rsd)
             await uhs.connect()
             self._uhs = uhs
+            self._hid_settle_until = time.monotonic() + _HID_CONNECT_SETTLE_SECONDS
         if self._touch_service_id is None:
             self._touch_service_id = await self._uhs.touchscreen_service_id(self._display_unique_id)
             logger.info(
                 "touch input -> touchscreen _ServiceID %d (display %d)", self._touch_service_id, self._display_id
             )
+        return self._uhs, self._touch_service_id
+
+    async def _ensure_indigo_locked(self) -> IndigoHIDService:
+        """Lazily open IndigoHIDService for hardware buttons (caller holds ``_hid_lock``)."""
         if self._indigo is None:
+            await self._wait_for_hid_attach_locked()
             indigo = IndigoHIDService(self._rsd)
             await indigo.connect()
             self._indigo = indigo
-        if self._hid_worker_task is None or self._hid_worker_task.done():
-            self._hid_worker_task = asyncio.create_task(self._hid_worker())
+            self._hid_settle_until = time.monotonic() + _HID_CONNECT_SETTLE_SECONDS
+        return self._indigo
 
     async def _stop_hid(self) -> None:
         # Drain pending requests so the new stream context doesn't get
         # POSTs queued against the old one. We keep the worker task ALIVE
-        # though -- on the next /touch it will lazily re-open UHS/Indigo
-        # against the fresh stream via _ensure_hid. Cancelling the worker
+        # though -- on the next input each handler will lazily re-open the
+        # HID service it needs against the fresh stream. Cancelling the worker
         # here would leave us with no consumer of _hid_queue after a
         # forced restart and touches would silently stall.
         while not self._hid_queue.empty():
@@ -1900,6 +1920,7 @@ class ScreenStreamServer:
                 self._hid_queue.get_nowait()
         async with self._hid_lock:
             self._hid_touch = None
+            self._hid_settle_until = 0.0
             if self._uhs is not None:
                 with contextlib.suppress(Exception):
                     await self._uhs.close()
@@ -1937,14 +1958,12 @@ class ScreenStreamServer:
     async def _hid_worker(self) -> None:
         """Single consumer that serially dispatches queued HID requests so
         order is preserved and HTTP handlers can return 200 immediately.
-        Lazily opens the HID services on the first queued request."""
+        Each handler lazily opens only the HID service it needs."""
         logger.info("hid worker started")
         try:
             while True:
                 path, body = await self._next_hid_request()
                 try:
-                    if self._uhs is None or self._indigo is None:
-                        await self._ensure_hid()
                     if path == "/touch":
                         handler = self._handle_touch
                     elif path == "/button":
@@ -1989,29 +2008,28 @@ class ScreenStreamServer:
             return 400, f"invalid touch request: {exc}".encode()
         if op not in {"contact", "release", "tap"}:
             return 400, f"unknown touch type {op!r}".encode()
-        await self._ensure_hid()
-        assert self._uhs is not None and self._touch_service_id is not None
-        service_id = self._touch_service_id
+        uhs, service_id = await self._ensure_uhs()
         if op != "release":
             if self._control_socket_dir is not None:
                 # Keep a contact recoverable even if the device received it
                 # but the send subsequently failed.
                 self._hid_touch = (x, y, time.monotonic() + _HID_TOUCH_IDLE_SECONDS)
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, service_id=service_id)
+            await uhs.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, service_id=service_id)
             if op == "contact":
                 return 200, b"ok"
             await asyncio.sleep(0.05)
-        await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
+        await uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=service_id)
         self._hid_touch = None
         return 200, b"ok"
 
-    async def _ensure_keyboard(self) -> None:
-        await self._ensure_hid()
-        if self._kb_service_id is None:
-            async with self._hid_lock:
-                if self._kb_service_id is None:
-                    assert self._uhs is not None
-                    self._kb_service_id = await self._uhs.create_keyboard_service()
+    async def _ensure_keyboard(self) -> tuple[UniversalHIDServiceService, int]:
+        async with self._hid_lock:
+            uhs, _ = await self._ensure_uhs_locked()
+            if self._kb_service_id is None:
+                await self._wait_for_hid_attach_locked()
+                self._kb_service_id = await uhs.create_keyboard_service()
+                self._hid_settle_until = time.monotonic() + _HID_CONNECT_SETTLE_SECONDS
+            return uhs, self._kb_service_id
 
     async def _handle_key(self, body: bytes) -> tuple[int, bytes]:
         """POST /key — JSON ``{usages: [int, int, ...]}``.
@@ -2026,9 +2044,8 @@ class ScreenStreamServer:
             usages = [int(u) for u in data.get("usages", [])]
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             return 400, f"invalid key request: {exc}".encode()
-        await self._ensure_keyboard()
-        assert self._uhs is not None and self._kb_service_id is not None
-        await self._uhs.send_keyboard(self._kb_service_id, usages)
+        uhs, kb_service_id = await self._ensure_keyboard()
+        await uhs.send_keyboard(kb_service_id, usages)
         return 200, b"ok"
 
     async def _handle_button(self, body: bytes) -> tuple[int, bytes]:
@@ -2045,10 +2062,9 @@ class ScreenStreamServer:
             return 400, f"invalid button request: {exc}".encode()
         if name in _GLOBE_SHORTCUTS and state == "press":
             async with self._hid_lock:
-                await self._ensure_hid_locked()
-                assert self._indigo is not None
+                indigo = await self._ensure_indigo_locked()
                 await asyncio.wait_for(
-                    _press_globe_shortcut(self._indigo, _GLOBE_SHORTCUTS[name]), timeout=_HID_BUTTON_TIMEOUT_SECONDS
+                    _press_globe_shortcut(indigo, _GLOBE_SHORTCUTS[name]), timeout=_HID_BUTTON_TIMEOUT_SECONDS
                 )
             return 200, b"ok"
         double_home = name == "app-switcher" and state == "press"
@@ -2062,9 +2078,7 @@ class ScreenStreamServer:
 
         # Closing an Indigo session during a press can lose the button-up.
         async with self._hid_lock:
-            await self._ensure_hid_locked()
-            indigo = self._indigo
-            assert indigo is not None
+            indigo = await self._ensure_indigo_locked()
 
             async def send_button() -> None:
                 if state in {"press", "down"}:
